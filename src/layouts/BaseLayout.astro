@@ -1,0 +1,39 @@
+---
+import "../styles/foundation.css";
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const {
+  title = "hieudinh.dev",
+  description = "A minimal static site.",
+} = Astro.props;
+const releaseSha = import.meta.env.PUBLIC_COMMIT_SHA ?? "unknown";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width" />
+    <meta name="description" content={description} />
+    <meta name="release-sha" content={releaseSha} />
+    <title>{title}</title>
+  </head>
+  <body>
+    <a href="#main-content">Skip to content</a>
+    <header>
+      <nav aria-label="Primary navigation">
+        <a href="/">hieudinh.dev</a>
+      </nav>
+    </header>
+    <main id="main-content">
+      <slot />
+    </main>
+    <footer>
+      <small>Release <code data-release-sha={releaseSha}>{releaseSha}</code></small>
+    </footer>
+  </body>
+</html>
