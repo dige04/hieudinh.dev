@@ -77,12 +77,12 @@ certificate before the first release.
 
 Verify setup and subsequent releases in both places:
 
-- GitHub: the Actions run for the PR or `main` commit, including the exact
-  commit SHA and the `validate` result.
+- GitHub: the Actions validation run for the PR, or an explicitly requested
+  manual dispatch, including the exact commit SHA and the `validate` result.
 - Cloudflare: the `hieudinh-dev` Builds/deployments history and Worker Versions
-  view. The selected version must show the source commit association where the
-  integration provides it. The live `/version.json` and HTML release marker
-  are the authoritative public SHA checks.
+  view for the `main` build. The selected version must show the source commit
+  association where the integration provides it. The live `/version.json` and
+  HTML release marker are the authoritative public SHA checks.
 
 The Cloudflare history is a short rollback window, not an archive. Keep Git,
 the committed lockfile, and the source commit as the long-term recovery record.
@@ -137,6 +137,7 @@ After Workers reports a successful deployment, run the checked-in smoke command
 from the repository root:
 
 ```sh
+export EXPECTED_COMMIT_SHA="<main-commit-sha>"
 npm run smoke:production
 ```
 
@@ -153,7 +154,7 @@ known generated page path; do not invent a feed, sitemap, or other endpoint.
 ```sh
 SMOKE_DIR="$(mktemp -d)"
 trap 'rm -rf "$SMOKE_DIR"' EXIT
-EXPECTED_SHA="<main-commit-sha>"
+export EXPECTED_COMMIT_SHA="<main-commit-sha>"
 KNOWN_PAGE_PATH="/<known-generated-page>"
 KNOWN_MISSING_PATH="/__smoke_missing__"
 
@@ -195,7 +196,7 @@ Expected results:
 | Check | Expected result |
 | --- | --- |
 | Apex TLS and root | Valid Cloudflare-managed TLS, no loop, final host `hieudinh.dev`, HTTP `200`. |
-| Root release identity | Root HTML contains the expected `EXPECTED_SHA` release marker; `/version.json` is `200` and both `commit` and `sha` equal `EXPECTED_SHA`. |
+| Root release identity | Root HTML contains the expected `EXPECTED_COMMIT_SHA` release marker; `/version.json` is `200` and both `commit` and `sha` equal `EXPECTED_COMMIT_SHA`. |
 | Root freshness | HTML has `Cache-Control: public, max-age=0, must-revalidate` and an `ETag`; it is not marked `immutable`. |
 | Baseline headers | Responses include `X-Content-Type-Options: nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`. |
 | Hashed asset | A generated `/_astro/*` asset is `200` with `Cache-Control: public, max-age=31536000, immutable`. |
