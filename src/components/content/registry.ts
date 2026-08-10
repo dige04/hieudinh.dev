@@ -11,9 +11,16 @@ export const hydrationPolicies = [
 
 export type HydrationPolicy = (typeof hydrationPolicies)[number];
 
+export type ContentComponentContext = {
+  component: string;
+  hydration: HydrationPolicy;
+};
+
 export type ContentComponentDefinition<PropsSchema extends z.ZodType = z.ZodType> = {
   props: PropsSchema;
   hydration: HydrationPolicy;
+  /** Optional trusted renderer; the transform can also emit a declarative marker. */
+  render?: (props: unknown, context: ContentComponentContext) => string;
 };
 
 export type ContentComponentRegistry = Record<string, ContentComponentDefinition>;

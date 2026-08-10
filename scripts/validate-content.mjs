@@ -3,7 +3,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { slug as githubSlug } from "github-slugger";
 import remarkMdx from "remark-mdx";
@@ -27,8 +27,15 @@ const ALLOWED_FRONTMATTER_KEYS = new Set([
   "cover",
   "references",
 ]);
-const ALLOWED_REGISTRY_SPECIFIER = "../../components/content/registry";
 const ALLOWED_REGISTRY_EXPORT = "contentComponentRegistry";
+const HYDRATION_POLICIES = new Set([
+  "static",
+  "client:load",
+  "client:idle",
+  "client:visible",
+  "client:media",
+  "client:only",
+]);
 const DANGEROUS_SCHEME_PATTERN = /^(?:javascript|data|vbscript|file|blob|node):/i;
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".avif"]);
 const UNSUPPORTED_AUTHORED_ASSET_EXTENSIONS = new Set([
@@ -581,7 +588,7 @@ function validateLink(record, node, definitions) {
 function interactiveValueIsUnsafe(value) {
   if (typeof value === "string") {
     return (
-      /<\/?(?:script|style|iframe|img)\b/i.test(value) ||
+      /<[^>]*>/i.test(value) ||
       /\bon[a-z][\w:-]*\s*=/i.test(value) ||
       /\b(?:process\s*\.\s*env|globalThis\s*\.|window\s*\.|document\s*\.)/i.test(value) ||
       /\b(?:fetch|require|eval|Function|WebSocket|XMLHttpRequest)\s*\(/i.test(value) ||
@@ -592,7 +599,10 @@ function interactiveValueIsUnsafe(value) {
   if (Array.isArray(value)) return value.some(interactiveValueIsUnsafe);
   if (isPlainRecord(value)) {
     return Object.entries(value).some(([key, nested]) => {
-      if (/^(?:import|export|client(?::|$)|hydrate|html|children|__proto__|constructor|prototype)$/i.test(key)) return true;
+      if (
+        /^(?:import|export|hydrate|html|children|__proto__|constructor|prototype)$/i.test(key) ||
+        /^client(?::|$)/i.test(key)
+      ) return true;
       if (/^on[a-z]/i.test(key)) return true;
       return interactiveValueIsUnsafe(nested);
     });
@@ -600,7 +610,7 @@ function interactiveValueIsUnsafe(value) {
   return false;
 }
 
-function validateInteractiveFence(record, node) {
+function validateInteractiveFence(record, node, registryEntries) {
   const line = nodeLine(record, node);
   if (typeof node.meta === "string" && node.meta.trim() !== "") {
     addDiagnostic(record.filePath, line, "interactive fences cannot contain a code-fence meta payload", nodeColumn(node));
@@ -616,26 +626,48 @@ function validateInteractiveFence(record, node) {
       addDiagnostic(record.filePath, line + 1, `interactive field is not allowed: ${key}`);
     }
   }
-  if (typeof value.component !== "string" || !/^[A-Z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*$/.test(value.component)) {
+  const validComponentName =
+    typeof value.component === "string" && /^[A-Z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*$/.test(value.component);
+  if (!validComponentName) {
     addDiagnostic(record.filePath, line + 1, "interactive component must be a valid component name");
   }
-  if (!Object.hasOwn(value, "props") || !isPlainRecord(value.props)) {
+  const hasPropsMapping = Object.hasOwn(value, "props") && isPlainRecord(value.props);
+  if (!hasPropsMapping) {
     addDiagnostic(record.filePath, line + 1, "interactive props must be a YAML mapping");
   }
   if (interactiveValueIsUnsafe(value)) {
     addDiagnostic(record.filePath, line + 1, "interactive payload contains executable, HTML, import, or client data");
   }
 
-  // The typed central registry is intentionally empty in this foundation.
-  // Every syntactically valid fence therefore fails closed here.
-  addDiagnostic(
-    record.filePath,
-    line + 1,
-    `unknown interactive component: ${typeof value.component === "string" ? value.component : "<missing>"}`,
-  );
+  if (!validComponentName || !registryEntries.has(value.component)) {
+    addDiagnostic(
+      record.filePath,
+      line + 1,
+      `unknown interactive component: ${typeof value.component === "string" ? value.component : "<missing>"}`,
+    );
+    return;
+  }
+
+  if (hasPropsMapping) {
+    const definition = registryEntries.get(value.component);
+    let result;
+    try {
+      result = definition.props.safeParse(value.props);
+    } catch {
+      addDiagnostic(record.filePath, line + 1, `interactive props schema failed: ${value.component}`);
+      return;
+    }
+    if (
+      !result?.success ||
+      !isPlainRecord(result.data) ||
+      Object.keys(value.props).some((key) => !Object.hasOwn(result.data, key))
+    ) {
+      addDiagnostic(record.filePath, line + 1, `invalid interactive props: ${value.component}`);
+    }
+  }
 }
 
-function inspectNormalMarkdownTree(record, tree) {
+function inspectNormalMarkdownTree(record, tree, registryEntries) {
   const definitions = collectDefinitions(tree);
   const codeRanges = [];
   walk(tree, (node) => {
@@ -653,7 +685,7 @@ function inspectNormalMarkdownTree(record, tree) {
 
   walk(tree, (node) => {
     if (node.type === "code") {
-      if (node.lang?.toLowerCase() === "interactive") validateInteractiveFence(record, node);
+      if (node.lang?.toLowerCase() === "interactive") validateInteractiveFence(record, node, registryEntries);
       return;
     }
     if (node.type === "html") {
@@ -670,9 +702,20 @@ function inspectNormalMarkdownTree(record, tree) {
   });
 }
 
-function registryComponentNamesFromSource(source) {
-  const emptyRegistry = /export\s+const\s+contentComponentRegistry\s*=\s*\{\s*\}\s+as\s+const\b/.test(source);
-  return emptyRegistry ? new Set() : null;
+function resolvesToCentralRegistry(record, specifier) {
+  if (
+    typeof specifier !== "string" ||
+    !specifier.startsWith(".") ||
+    specifier.includes("\\") ||
+    /[?#]/.test(specifier)
+  ) {
+    return false;
+  }
+  const resolved = path.resolve(path.dirname(record.filePath), specifier);
+  return (
+    path.normalize(resolved) === path.normalize(REGISTRY_FILE) ||
+    path.normalize(`${resolved}.ts`) === path.normalize(REGISTRY_FILE)
+  );
 }
 
 function inspectMdxEsm(record, node) {
@@ -684,7 +727,7 @@ function inspectMdxEsm(record, node) {
   for (const statement of estree.body) {
     if (statement.type === "ImportDeclaration") {
       const specifier = statement.source?.value;
-      if (specifier !== ALLOWED_REGISTRY_SPECIFIER) {
+      if (!resolvesToCentralRegistry(record, specifier)) {
         addDiagnostic(record.filePath, nodeLine(record, node), "MDX imports are limited to the central content registry");
         continue;
       }
@@ -708,7 +751,7 @@ function inspectMdxEsm(record, node) {
   }
 }
 
-function inspectMdxJsx(record, node, registryNames) {
+function inspectMdxJsx(record, node, registryEntries) {
   const lowerName = typeof node.name === "string" ? node.name.toLowerCase() : "";
   if (["script", "style", "iframe"].includes(lowerName)) {
     addDiagnostic(record.filePath, nodeLine(record, node), `${lowerName} JSX is not allowed`);
@@ -729,16 +772,16 @@ function inspectMdxJsx(record, node, registryNames) {
       validateExternalOrLocalUrl(record, attribute.value, nodeLine(record, node), "image", { image: true });
     }
   }
-  if (typeof node.name !== "string" || !registryNames.has(node.name)) {
+  if (typeof node.name !== "string" || !registryEntries.has(node.name)) {
     addDiagnostic(record.filePath, nodeLine(record, node), `unknown MDX component: ${node.name || "<anonymous>"}`);
   }
 }
 
-function inspectMdxTree(record, tree, registryNames) {
+function inspectMdxTree(record, tree, registryEntries) {
   const definitions = collectDefinitions(tree);
   walk(tree, (node) => {
     if (node.type === "code") {
-      if (node.lang?.toLowerCase() === "interactive") validateInteractiveFence(record, node);
+      if (node.lang?.toLowerCase() === "interactive") validateInteractiveFence(record, node, registryEntries);
       return;
     }
     if (["image", "imageReference", "link", "linkReference"].includes(node.type)) {
@@ -754,14 +797,14 @@ function inspectMdxTree(record, tree, registryNames) {
       return;
     }
     if (["mdxJsxFlowElement", "mdxJsxTextElement"].includes(node.type)) {
-      inspectMdxJsx(record, node, registryNames);
+      inspectMdxJsx(record, node, registryEntries);
       return;
     }
     if (node.type === "text") inspectMarkdownText(record, node);
   });
 }
 
-async function validateBody(record, registryNames) {
+async function validateBody(record, registryEntries) {
   let markdownTree;
   try {
     markdownTree = parseMarkdown(record.body, false);
@@ -771,7 +814,7 @@ async function validateBody(record, registryNames) {
   }
 
   if (record.extension === ".md") {
-    inspectNormalMarkdownTree(record, markdownTree);
+    inspectNormalMarkdownTree(record, markdownTree, registryEntries);
     const mdxSource = maskMarkdownAutolinks(record.body, markdownTree);
     try {
       const mdxTree = parseMarkdown(mdxSource, true);
@@ -795,7 +838,7 @@ async function validateBody(record, registryNames) {
       addDiagnostic(record.filePath, bodyLine(record), "MDX syntax could not be parsed safely");
       return;
     }
-    inspectMdxTree(record, mdxTree, registryNames);
+    inspectMdxTree(record, mdxTree, registryEntries);
   }
 }
 
@@ -804,6 +847,20 @@ function validateAssets(record) {
   if (typeof record.data.cover === "string") {
     validateExternalOrLocalUrl(record, record.data.cover, line, "cover", { image: true });
   }
+}
+
+function normalizeContentReference(value) {
+  if (typeof value === "string" && validLocalReferenceId(value)) {
+    return { collection: "blog", id: value.trim() };
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const id = String(value);
+    return validLocalReferenceId(id) ? { collection: "blog", id } : null;
+  }
+  if (!isPlainRecord(value) || !COLLECTION_SET.has(value.collection)) return null;
+  const id = value.id ?? value.slug;
+  if (!validLocalReferenceId(id)) return null;
+  return { collection: value.collection, id: id.trim() };
 }
 
 function validateReferences(records) {
@@ -822,36 +879,66 @@ function validateReferences(records) {
   for (const record of records) {
     if (!Array.isArray(record.data.references)) continue;
     for (const reference of record.data.references) {
-      if (!isPlainRecord(reference) || !COLLECTION_SET.has(reference.collection) || !validLocalReferenceId(reference.id)) {
+      const normalizedReference = normalizeContentReference(reference);
+      if (!normalizedReference) {
         addDiagnostic(record.filePath, 1 + yamlFieldLine(record.frontmatterYaml, "references"), "invalid local collection reference");
         continue;
       }
-      const targetKey = `${reference.collection}:${reference.id}`;
+      const targetKey = `${normalizedReference.collection}:${normalizedReference.id}`;
       if (!routeIds.has(targetKey)) {
-        addDiagnostic(record.filePath, 1 + yamlFieldLine(record.frontmatterYaml, "references"), `missing local collection reference: ${reference.collection}/${reference.id}`);
+        addDiagnostic(record.filePath, 1 + yamlFieldLine(record.frontmatterYaml, "references"), `missing local collection reference: ${normalizedReference.collection}/${normalizedReference.id}`);
       }
     }
   }
 }
 
-async function readRegistryNames() {
-  let source;
+async function readRegistryEntries() {
+  let registryModule;
   try {
-    source = await fs.readFile(REGISTRY_FILE, "utf8");
+    registryModule = await import(pathToFileURL(REGISTRY_FILE).href);
   } catch {
-    addDiagnostic(REGISTRY_FILE, 1, "central content component registry is missing");
-    return new Set();
+    addDiagnostic(REGISTRY_FILE, 1, "central content component registry could not be loaded safely");
+    return new Map();
   }
-  const names = registryComponentNamesFromSource(source);
-  if (!names) {
-    addDiagnostic(REGISTRY_FILE, 1, "registry entries require an accompanying validator contract");
-    return new Set();
+
+  const registry = registryModule.contentComponentRegistry;
+  if (!isPlainRecord(registry)) {
+    addDiagnostic(REGISTRY_FILE, 1, "central content component registry must be a record");
+    return new Map();
   }
-  return names;
+
+  const entries = new Map();
+  for (const name of Object.keys(registry).sort(compareStrings)) {
+    const definition = registry[name];
+    let valid = true;
+    if (!/^[A-Z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*$/.test(name)) {
+      addDiagnostic(REGISTRY_FILE, 1, `invalid interactive component name: ${name}`);
+      valid = false;
+    }
+    if (!isPlainRecord(definition)) {
+      addDiagnostic(REGISTRY_FILE, 1, `invalid interactive component definition: ${name}`);
+      valid = false;
+    } else {
+      if (!definition.props || typeof definition.props.safeParse !== "function") {
+        addDiagnostic(REGISTRY_FILE, 1, `interactive component props schema is invalid: ${name}`);
+        valid = false;
+      }
+      if (!HYDRATION_POLICIES.has(definition.hydration)) {
+        addDiagnostic(REGISTRY_FILE, 1, `interactive component hydration policy is invalid: ${name}`);
+        valid = false;
+      }
+      if (definition.render !== undefined && typeof definition.render !== "function") {
+        addDiagnostic(REGISTRY_FILE, 1, `interactive component render policy is invalid: ${name}`);
+        valid = false;
+      }
+    }
+    if (valid) entries.set(name, definition);
+  }
+  return entries;
 }
 
 async function main() {
-  const registryNames = await readRegistryNames();
+  const registryEntries = await readRegistryEntries();
   const candidates = [];
   for (const collection of COLLECTIONS) {
     await collectFiles(path.join(CONTENT_ROOT, collection), collection, candidates);
@@ -881,7 +968,7 @@ async function main() {
 
   for (const record of records) {
     validateAssets(record);
-    await validateBody(record, registryNames);
+    await validateBody(record, registryEntries);
   }
   await Promise.all(pendingAssetChecks);
   validateReferences(records);

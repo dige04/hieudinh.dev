@@ -1,13 +1,8 @@
-import { defineCollection } from "astro:content";
+import { defineCollection, reference } from "astro:content";
 import { glob } from "astro/loaders";
 import { z } from "astro/zod";
 
-const contentReference = z
-  .object({
-    collection: z.enum(["blog", "projects"]),
-    id: z.string().trim().min(1),
-  })
-  .strict();
+const contentReference = z.union([reference("blog"), reference("projects")]);
 
 const commonSchema = ({ image }: { image: () => z.ZodType }) =>
   z
