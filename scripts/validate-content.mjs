@@ -209,9 +209,12 @@ function validLocalReferenceId(id) {
   );
 }
 
-function derivedRouteId(relativeEntryPath) {
-  const withoutExtension = relativeEntryPath.replace(/\.(?:md|mdx)$/i, "");
-  const segments = withoutExtension
+function astroEntryId(relativeEntryPath) {
+  return relativeEntryPath.replace(/\.(?:md|mdx)$/i, "");
+}
+
+function publicRouteId(entryId) {
+  const segments = entryId
     .split("/")
     .map((segment) => githubSlug(segment))
     .filter((segment) => segment !== "");
@@ -347,6 +350,7 @@ function validateFrontmatter(record, split) {
     addDiagnostic(record.filePath, fieldLine("references"), "references must be an array");
   }
 
+  const entryId = astroEntryId(record.relativeEntryPath);
   return {
     ...record,
     data: {
@@ -356,7 +360,8 @@ function validateFrontmatter(record, split) {
     source: record.source,
     body: split.body,
     bodyOffset: split.bodyOffset,
-    routeId: derivedRouteId(record.relativeEntryPath),
+    entryId,
+    publicRouteId: publicRouteId(entryId),
   };
 }
 
@@ -864,16 +869,18 @@ function normalizeContentReference(value) {
 }
 
 function validateReferences(records) {
-  const routeIds = new Map();
+  const publicRouteIds = new Map();
+  const entryIds = new Map();
   for (const record of records) {
-    const key = `${record.collection}:${record.routeId}`;
-    const previous = routeIds.get(key);
+    const publicRouteKey = `${record.collection}:${record.publicRouteId}`;
+    const previous = publicRouteIds.get(publicRouteKey);
     if (previous) {
-      addDiagnostic(record.filePath, 1, `duplicate derived route ID: ${record.collection}/${record.routeId || "<root>"}`);
-      addDiagnostic(previous.filePath, 1, `duplicate derived route ID: ${record.collection}/${record.routeId || "<root>"}`);
+      addDiagnostic(record.filePath, 1, `duplicate public route ID: ${record.collection}/${record.publicRouteId || "<root>"}`);
+      addDiagnostic(previous.filePath, 1, `duplicate public route ID: ${record.collection}/${record.publicRouteId || "<root>"}`);
     } else {
-      routeIds.set(key, record);
+      publicRouteIds.set(publicRouteKey, record);
     }
+    entryIds.set(`${record.collection}:${record.entryId}`, record);
   }
 
   for (const record of records) {
@@ -885,7 +892,7 @@ function validateReferences(records) {
         continue;
       }
       const targetKey = `${normalizedReference.collection}:${normalizedReference.id}`;
-      if (!routeIds.has(targetKey)) {
+      if (!entryIds.has(targetKey)) {
         addDiagnostic(record.filePath, 1 + yamlFieldLine(record.frontmatterYaml, "references"), `missing local collection reference: ${normalizedReference.collection}/${normalizedReference.id}`);
       }
     }
