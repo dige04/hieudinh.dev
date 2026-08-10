@@ -21,7 +21,12 @@
   },
   "devDependencies": {
     "@astrojs/check": "0.9.10",
+    "github-slugger": "2.0.0",
+    "remark-mdx": "3.1.1",
+    "remark-parse": "11.0.0",
     "typescript": "6.0.3",
+    "unified": "11.0.5",
+    "yaml": "2.9.0",
     "wrangler": "4.120.0"
   }
 }
