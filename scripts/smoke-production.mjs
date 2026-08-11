@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isContentHashedAsset } from "./validate-dist.mjs";
 
 const SCRIPT_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(SCRIPT_DIRECTORY, "..");
@@ -251,27 +252,19 @@ function parseHtml(html) {
   return { markers, stylesheets, pageLinks };
 }
 
-function isHashedAsset(pathname) {
-  const name = path.posix.basename(pathname);
-  const stem = name.replace(/\.[^.]+$/, "");
-  return stem.split(/[._-]/).some((part) => part.length >= 8 && /^[A-Za-z0-9_-]+$/.test(part) && /[A-Z0-9_-]/.test(part));
-}
-
-function cacheDirectives(value) {
-  return String(value || "").split(",").map((part) => part.trim().toLowerCase()).filter(Boolean);
-}
-
-function maxAgeValues(value) {
-  return cacheDirectives(value).flatMap((directive) => {
-    const match = /^max-age\s*=\s*(\d+)$/.exec(directive);
-    return match ? [Number(match[1])] : [];
-  });
-}
-
-function assertHeader(errors, response, name, predicate, message) {
+function assertHeader(errors, response, name, predicate, message, scope = "response") {
   const value = response.headers.get(name);
-  if (!predicate(value)) errors.push(`${name}: ${message}${value ? ` (observed ${JSON.stringify(value)})` : " (missing)"}`);
+  if (!predicate(value)) errors.push(`${scope} ${name}: ${message}${value ? ` (observed ${JSON.stringify(value)})` : " (missing)"}`);
   return value;
+}
+
+function assertBaselineHeaders(errors, response, scope) {
+  assertHeader(errors, response, "x-content-type-options", (value) => value?.trim().toLowerCase() === "nosniff", "must be exactly nosniff", scope);
+  assertHeader(errors, response, "referrer-policy", (value) => value?.trim().toLowerCase() === "strict-origin-when-cross-origin", "must be exactly strict-origin-when-cross-origin", scope);
+}
+
+function assertExactCacheControl(errors, response, expected, scope) {
+  assertHeader(errors, response, "cache-control", (value) => value?.trim().toLowerCase() === expected, `must be exactly ${expected}`, scope);
 }
 
 function addError(errors, message) {
@@ -411,12 +404,9 @@ async function main() {
       if (!isUsableSha(value)) addError(errors, "root: release SHA marker is empty, unknown, or malformed");
       else if (value !== expected.value) addError(errors, `root: expected SHA ${expected.value}, observed ${value}`);
     }
-    assertHeader(errors, root.response, "cache-control", (value) => {
-      const directives = cacheDirectives(value);
-      const ages = maxAgeValues(value);
-      return ages.length === 1 && ages[0] === 0 && directives.includes("must-revalidate") && !directives.includes("immutable");
-    }, "HTML must be revalidating with max-age=0, must-revalidate, and no immutable");
-    assertHeader(errors, root.response, "etag", (value) => Boolean(value?.trim()), "HTML must expose an ETag");
+    assertBaselineHeaders(errors, root.response, "root");
+    assertExactCacheControl(errors, root.response, "public, max-age=0, must-revalidate", "root");
+    assertHeader(errors, root.response, "etag", (value) => Boolean(value?.trim()), "HTML must expose an ETag", "root");
   } catch (error) {
     addError(errors, `root: ${error.message}`);
   }
@@ -453,13 +443,13 @@ async function main() {
   const uniqueStylesheets = [...new Set(stylesheetPaths)].sort(compareStrings);
   if (!uniqueStylesheets.length) addError(errors, "root: no referenced /_astro CSS stylesheet");
   for (const stylesheetPath of uniqueStylesheets) {
-    if (!isHashedAsset(stylesheetPath)) addError(errors, `asset ${stylesheetPath}: filename is not content-hashed`);
+    if (!isContentHashedAsset(stylesheetPath)) addError(errors, `asset ${stylesheetPath}: filename is not content-hashed`);
     try {
       const asset = await request(requestPath(stylesheetPath), requestOptions);
       if (asset.response.status !== 200) addError(errors, `asset ${stylesheetPath}: expected 200, observed ${asset.response.status}`);
-      const directives = cacheDirectives(asset.response.headers.get("cache-control"));
-      const ages = maxAgeValues(asset.response.headers.get("cache-control"));
-      if (ages.length !== 1 || ages[0] !== 31_536_000 || !directives.includes("immutable")) addError(errors, `asset ${stylesheetPath}: expected exactly one-year immutable caching`);
+      const assetScope = `asset ${stylesheetPath}`;
+      assertBaselineHeaders(errors, asset.response, assetScope);
+      assertExactCacheControl(errors, asset.response, "public, max-age=31536000, immutable", assetScope);
     } catch (error) {
       addError(errors, `asset ${stylesheetPath}: ${error.message}`);
     }

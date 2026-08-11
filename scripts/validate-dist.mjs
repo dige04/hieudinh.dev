@@ -384,7 +384,7 @@ function sourceRouteForFile(relativePath) {
 function isContentHashedAsset(relativePath) {
   const name = path.posix.basename(relativePath);
   const stem = name.replace(/\.[^.]+$/, "");
-  return stem.split(/[._-]/).some((part) => part.length >= 8 && /^[A-Za-z0-9_-]+$/.test(part) && /[A-Z0-9_-]/.test(part));
+  return stem.split(/[._-]/).slice(1).some((part) => /^[A-Za-z0-9_-]{8,64}$/.test(part));
 }
 
 function validateRawPath(rawPath) {
@@ -453,7 +453,13 @@ function candidateOutputPaths(pathname) {
 }
 
 function resolveOutputFile(pathname, fileMap) {
-  for (const candidate of candidateOutputPaths(pathname)) {
+  let decodedPathname;
+  try {
+    decodedPathname = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  for (const candidate of candidateOutputPaths(decodedPathname)) {
     if (fileMap.has(candidate)) return fileMap.get(candidate);
   }
   return null;
@@ -503,18 +509,40 @@ function parseFrontmatter(text) {
   const match = /^\uFEFF?---\s*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
   if (!match) return null;
   let draftValue;
-  let slug;
-  let id;
   for (const line of match[1].split(/\r?\n/)) {
     const field = /^\s*([A-Za-z][\w-]*)\s*:\s*(.*?)\s*$/.exec(line);
     if (!field) continue;
     const key = field[1].toLowerCase();
     const value = field[2].replace(/\s+#.*$/, "").trim().replace(/^("|')([\s\S]*)\1$/, "$2");
     if (key === "draft") draftValue = value;
-    if (key === "slug") slug = value;
-    if (key === "id") id = value;
   }
-  return { draftValue, slug, id };
+  return { draftValue };
+}
+
+function githubSlug(value) {
+  if (typeof value !== "string") return "";
+  return value
+    .toLowerCase()
+    .replace(/[^\S ]/gu, "")
+    .replace(/[\p{Cc}\p{Cf}\p{P}\p{S}]/gu, "")
+    .replace(/ /g, "-");
+}
+
+function publicRouteIdForEntryId(entryId) {
+  const segments = entryId.split("/");
+  if (segments.at(-1) === "index") segments.pop();
+  return segments.join("/");
+}
+
+function astroEntryIdentity(relativeEntryPath) {
+  const withoutExtension = relativeEntryPath.replace(/\.(?:md|mdx)$/i, "");
+  const rawSegments = withoutExtension.split("/");
+  const segments = rawSegments.map((segment) => githubSlug(segment));
+  const emptySlugSegments = rawSegments.flatMap((segment, index) => (segments[index] === "" ? [segment] : []));
+  if (emptySlugSegments.length) return { emptySlugSegments };
+  if (segments.length > 1 && segments.at(-1) === "index") segments.pop();
+  const entryId = segments.join("/");
+  return { entryId, publicRouteId: publicRouteIdForEntryId(entryId) };
 }
 
 async function collectDraftIds(sourceRoot, errors) {
@@ -523,12 +551,13 @@ async function collectDraftIds(sourceRoot, errors) {
   try {
     entries = await fs.readdir(contentRoot, { withFileTypes: true });
   } catch (error) {
-    if (error.code === "ENOENT") return [];
+    if (error.code === "ENOENT") return { draftIds: [], rootDraftEntries: 0 };
     errors.push(`cannot read source content directory: ${error.code || error.message}`);
-    return [];
+    return { draftIds: [], rootDraftEntries: 0 };
   }
 
   const draftIds = new Set();
+  let rootDraftEntries = 0;
   const sourceFiles = [];
   async function visit(directory, collection, relativeDirectory) {
     let children;
@@ -563,6 +592,17 @@ async function collectDraftIds(sourceRoot, errors) {
     const b = `${right.collection}/${right.relativeDirectory}/${right.fileName}`;
     return compareStrings(a, b);
   })) {
+    const relativeEntryPath = path.posix.join(
+      sourceFile.relativeDirectory ? toPosixPath(sourceFile.relativeDirectory) : "",
+      sourceFile.fileName,
+    ).replace(/^\.\//, "");
+    const entryIdentity = astroEntryIdentity(relativeEntryPath);
+    if (entryIdentity.emptySlugSegments) {
+      for (const segment of entryIdentity.emptySlugSegments) {
+        errors.push(`source content ${toPosixPath(path.relative(sourceRoot, sourceFile.absolutePath))}: authored path segment has an empty GitHub slug: ${segment}`);
+      }
+      continue;
+    }
     let text;
     try {
       text = await fs.readFile(sourceFile.absolutePath, "utf8");
@@ -580,16 +620,10 @@ async function collectDraftIds(sourceRoot, errors) {
     const isDraft = draftValue === undefined || draftValue.toLowerCase() === "true";
     if (!isDraft) continue;
 
-    const withoutExtension = path.posix.join(
-      sourceFile.relativeDirectory ? toPosixPath(sourceFile.relativeDirectory) : "",
-      sourceFile.fileName.replace(/\.(?:md|mdx)$/i, ""),
-    ).replace(/^\.?\//, "");
-    const id = withoutExtension.endsWith("/index") ? withoutExtension.slice(0, -"/index".length) : withoutExtension;
-    for (const candidate of [id, path.posix.basename(id), frontmatter.slug, frontmatter.id]) {
-      if (candidate?.trim()) draftIds.add(candidate.trim().replace(/^\/+|\/+$/g, ""));
-    }
+    if (entryIdentity.publicRouteId === "") rootDraftEntries += 1;
+    else draftIds.add(entryIdentity.publicRouteId);
   }
-  return [...draftIds].sort(compareStrings);
+  return { draftIds: [...draftIds].sort(compareStrings), rootDraftEntries };
 }
 
 function containsDraftId(value, draftId) {
@@ -601,6 +635,13 @@ function containsDraftId(value, draftId) {
 }
 
 function parseHeaders(text, errors) {
+  const globalSelector = "/*";
+  const astroSelector = "/_astro/*";
+  const expectedAssetCacheControl = "public, max-age=31536000, immutable";
+  const expectedSecurityHeaders = new Map([
+    ["x-content-type-options", "nosniff"],
+    ["referrer-policy", "strict-origin-when-cross-origin"],
+  ]);
   const blocks = [];
   let current;
   for (const [lineNumber, rawLine] of text.split(/\r?\n/).entries()) {
@@ -637,6 +678,33 @@ function parseHeaders(text, errors) {
       if (header.name === "cache-control" && /(?:^|,)\s*immutable\s*(?:,|$)/i.test(header.value) && block.selector !== "/_astro/*") {
         errors.push(`_headers:${header.lineNumber}: immutable caching is only allowed on /_astro/*`);
       }
+    }
+  }
+
+  const globalBlocks = blocks.filter((block) => block.selector === globalSelector);
+  if (globalBlocks.length !== 1) {
+    errors.push(`_headers: expected exactly one ${globalSelector} security-header stanza`);
+  } else {
+    const globalBlock = globalBlocks[0];
+    for (const [headerName, expectedValue] of expectedSecurityHeaders) {
+      const matchingHeaders = globalBlock.headers.filter((header) => header.name === headerName);
+      if (matchingHeaders.length !== 1) {
+        errors.push(`_headers:${globalBlock.lineNumber}: ${globalSelector} must define exactly one ${headerName} header`);
+      } else if (matchingHeaders[0].value.trim().toLowerCase() !== expectedValue) {
+        errors.push(`_headers:${matchingHeaders[0].lineNumber}: ${headerName} must be exactly ${expectedValue}`);
+      }
+    }
+  }
+
+  const astroBlocks = blocks.filter((block) => block.selector === astroSelector);
+  if (astroBlocks.length !== 1) {
+    errors.push(`_headers: expected exactly one ${astroSelector} cache stanza`);
+  } else {
+    const astroCacheHeaders = astroBlocks[0].headers.filter((header) => header.name === "cache-control");
+    if (astroCacheHeaders.length !== 1) {
+      errors.push(`_headers:${astroBlocks[0].lineNumber}: ${astroSelector} must define exactly one Cache-Control header`);
+    } else if (astroCacheHeaders[0].value.trim().toLowerCase() !== expectedAssetCacheControl) {
+      errors.push(`_headers:${astroCacheHeaders[0].lineNumber}: ${astroSelector} Cache-Control must be exactly ${expectedAssetCacheControl}`);
     }
   }
 
@@ -876,9 +944,12 @@ async function main() {
   if (fileMap.has("_headers")) parseHeaders(await readUtf8(fileMap.get("_headers"), errors), errors);
   if (fileMap.has("_redirects")) parseRedirects(await readUtf8(fileMap.get("_redirects"), errors), errors);
 
-  const draftIds = await collectDraftIds(sourceRoot, errors);
-  if (draftIds.length) {
-    for (const draftId of draftIds) {
+  const draftInfo = await collectDraftIds(sourceRoot, errors);
+  if (draftInfo.rootDraftEntries && fileMap.has("index.html")) {
+    errors.push("draft public route ID <root> leaked into index.html");
+  }
+  if (draftInfo.draftIds.length) {
+    for (const draftId of draftInfo.draftIds) {
       for (const file of files) {
         if (containsDraftId(file.relativePath, draftId)) errors.push(`draft ID ${draftId} leaked into output route ${file.relativePath}`);
         if (TEXT_INDEX_EXTENSIONS.has(fileExtension(file.relativePath)) && containsDraftId(file.text ?? "", draftId)) errors.push(`draft ID ${draftId} leaked into ${file.relativePath}`);
@@ -894,11 +965,15 @@ async function main() {
     return;
   }
   const maxFileBytes = files.reduce((largest, file) => Math.max(largest, file.size), 0);
-  console.log(`validate-dist: PASS (${files.length} files; largest ${maxFileBytes} bytes; expected SHA ${expected.value}; ${draftIds.length} draft IDs checked)`);
+  console.log(`validate-dist: PASS (${files.length} files; largest ${maxFileBytes} bytes; expected SHA ${expected.value}; ${draftInfo.draftIds.length + draftInfo.rootDraftEntries} draft IDs checked)`);
 }
 
-main().catch((error) => {
-  console.error("validate-dist: FAIL");
-  console.error(`- fatal: ${error?.message || String(error)}`);
-  process.exitCode = 1;
-});
+export { astroEntryIdentity, githubSlug, isContentHashedAsset, publicRouteIdForEntryId };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error("validate-dist: FAIL");
+    console.error(`- fatal: ${error?.message || String(error)}`);
+    process.exitCode = 1;
+  });
+}
