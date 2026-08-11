@@ -941,7 +941,8 @@ async function main() {
     else if (fragment && fileExtension(target.relativePath) !== ".html") errors.push(`${reference.sourceFile}: fragment target ${JSON.stringify(reference.raw)} is not an HTML document`);
   }
 
-  if (fileMap.has("_headers")) parseHeaders(await readUtf8(fileMap.get("_headers"), errors), errors);
+  if (!fileMap.has("_headers")) errors.push("missing required output file: _headers");
+  else parseHeaders(await readUtf8(fileMap.get("_headers"), errors), errors);
   if (fileMap.has("_redirects")) parseRedirects(await readUtf8(fileMap.get("_redirects"), errors), errors);
 
   const draftInfo = await collectDraftIds(sourceRoot, errors);
