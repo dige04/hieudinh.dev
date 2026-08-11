@@ -1,7 +1,11 @@
 import { execFileSync } from "node:child_process";
 
 import mdx from "@astrojs/mdx";
+import { unified } from "@astrojs/markdown-remark";
 import { defineConfig } from "astro/config";
+
+import { contentComponentRegistry } from "./src/components/content/registry.ts";
+import { interactiveFencePlugin } from "./src/components/content/interactive-fence.mjs";
 
 function gitCommitSha() {
   try {
@@ -27,6 +31,11 @@ export default defineConfig({
   output: "static",
   build: {
     inlineStylesheets: "never",
+  },
+  markdown: {
+    processor: unified({
+      remarkPlugins: [[interactiveFencePlugin, { registry: contentComponentRegistry }]],
+    }),
   },
   integrations: [mdx()],
   vite: {
