@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { slug as githubSlug } from "github-slugger";
 
 const SCRIPT_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(SCRIPT_DIRECTORY, "..");
@@ -517,15 +518,6 @@ function parseFrontmatter(text) {
     if (key === "draft") draftValue = value;
   }
   return { draftValue };
-}
-
-function githubSlug(value) {
-  if (typeof value !== "string") return "";
-  return value
-    .toLowerCase()
-    .replace(/[^\S ]/gu, "")
-    .replace(/[\p{Cc}\p{Cf}\p{P}\p{S}]/gu, "")
-    .replace(/ /g, "-");
 }
 
 function publicRouteIdForEntryId(entryId) {
