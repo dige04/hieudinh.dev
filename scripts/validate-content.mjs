@@ -211,16 +211,16 @@ function validLocalReferenceId(id) {
 
 function astroEntryId(relativeEntryPath) {
   const withoutExtension = relativeEntryPath.replace(/\.(?:md|mdx)$/i, "");
-  const segments = withoutExtension
-    .split("/")
-    .map((segment) => githubSlug(segment))
-    .filter((segment) => segment !== "");
+  const rawSegments = withoutExtension.split("/");
+  const segments = rawSegments.map((segment) => githubSlug(segment));
+  const emptySlugSegments = rawSegments.flatMap((segment, index) => (segments[index] === "" ? [segment] : []));
+  if (emptySlugSegments.length > 0) return { emptySlugSegments };
   if (segments.length > 1 && segments.at(-1) === "index") segments.pop();
-  return segments.join("/");
+  return { entryId: segments.join("/") };
 }
 
 function publicRouteId(entryId) {
-  const segments = entryId.split("/").filter((segment) => segment !== "");
+  const segments = entryId.split("/");
   if (segments.at(-1) === "index") segments.pop();
   return segments.join("/");
 }
@@ -353,7 +353,14 @@ function validateFrontmatter(record, split) {
     addDiagnostic(record.filePath, fieldLine("references"), "references must be an array");
   }
 
-  const entryId = astroEntryId(record.relativeEntryPath);
+  const entryIdentity = astroEntryId(record.relativeEntryPath);
+  if (entryIdentity.emptySlugSegments) {
+    for (const segment of entryIdentity.emptySlugSegments) {
+      addDiagnostic(record.filePath, 1, `authored path segment has an empty GitHub slug: ${segment}`);
+    }
+    return null;
+  }
+  const entryId = entryIdentity.entryId;
   return {
     ...record,
     data: {
