@@ -210,14 +210,17 @@ function validLocalReferenceId(id) {
 }
 
 function astroEntryId(relativeEntryPath) {
-  return relativeEntryPath.replace(/\.(?:md|mdx)$/i, "");
-}
-
-function publicRouteId(entryId) {
-  const segments = entryId
+  const withoutExtension = relativeEntryPath.replace(/\.(?:md|mdx)$/i, "");
+  const segments = withoutExtension
     .split("/")
     .map((segment) => githubSlug(segment))
     .filter((segment) => segment !== "");
+  if (segments.length > 1 && segments.at(-1) === "index") segments.pop();
+  return segments.join("/");
+}
+
+function publicRouteId(entryId) {
+  const segments = entryId.split("/").filter((segment) => segment !== "");
   if (segments.at(-1) === "index") segments.pop();
   return segments.join("/");
 }
