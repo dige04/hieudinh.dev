@@ -420,3 +420,5 @@ failed-build drill and that the restored version passed smoke.
   Obsidian, the runbook, and task packets.
 - Any future secret, API, database, or runtime binding requires a new
   architecture decision and a new owner-approved implementation scope.
+
+<!-- disposable: ci/gate-proof-20260812 — temporary proof that the validate check runs; delete with the PR -->
